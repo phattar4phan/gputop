@@ -114,4 +114,14 @@ GpuTopError gputop_nvidia_backend_create(
 );
 #endif
 
+GpuTopError gputop_amd_backend_create(
+    GpuBackend *backend,
+    const GpuBackendOptions *options
+);
+
+GpuTopError gputop_intel_backend_create(
+    GpuBackend *backend,
+    const GpuBackendOptions *options
+);
+
 #endif
