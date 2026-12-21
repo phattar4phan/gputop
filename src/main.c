@@ -1,152 +1,77 @@
+#include "header/config.h"
+#include "header/dashboard.h"
 #include "header/error.h"
 #include "header/gpu.h"
 #include "header/logger.h"
+#include "header/sampler.h"
 
 #include <inttypes.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
 
-static const char *vendor_name(GpuVendor vendor)
+static volatile sig_atomic_t stop_requested = 0;
+
+static void handle_signal(int signo)
 {
-    switch (vendor) {
-    case GPU_VENDOR_NVIDIA:
-        return "nvidia";
-    case GPU_VENDOR_AMD:
-        return "amd";
-    case GPU_VENDOR_INTEL:
-        return "intel";
-    case GPU_VENDOR_UNKNOWN:
-    default:
-        return "unknown";
-    }
+    (void)signo;
+    stop_requested = 1;
 }
 
-static void print_telemetry(const GpuTelemetry *telemetry)
-{
-    if (telemetry->utilization_valid) {
-        printf("  util: %" PRIu32 "%%\n",
-               telemetry->utilization_percent);
-    } else {
-        printf("  util: N/A\n");
-    }
-
-    if (telemetry->temperature_valid) {
-        printf("  temp: %.1f C\n", telemetry->temperature_celsius);
-    } else {
-        printf("  temp: N/A\n");
-    }
-
-    if (telemetry->power_valid) {
-        printf("  power: %" PRIu32 " mW\n", telemetry->power_mw);
-    } else {
-        printf("  power: N/A\n");
-    }
-
-    if (telemetry->fan_valid) {
-        printf("  fan: %" PRIu32 "%%\n", telemetry->fan_percent);
-    } else if (telemetry->fan_rpm_valid) {
-        printf("  fan: %" PRIu32 " RPM\n", telemetry->fan_rpm);
-    } else {
-        printf("  fan: N/A\n");
-    }
-
-    if (telemetry->core_clock_valid) {
-        printf("  core clock: %" PRIu32 " MHz\n",
-               telemetry->core_clock_mhz);
-    } else {
-        printf("  core clock: N/A\n");
-    }
-
-    if (telemetry->memory_clock_valid) {
-        printf("  mem clock: %" PRIu32 " MHz\n",
-               telemetry->memory_clock_mhz);
-    } else {
-        printf("  mem clock: N/A\n");
-    }
-
-    if (telemetry->memory.valid) {
-        printf("  memory: %" PRIu64 "/%" PRIu64 " bytes\n",
-               telemetry->memory.used_bytes,
-               telemetry->memory.total_bytes);
-    } else {
-        printf("  memory: N/A\n");
-    }
-}
-
-// mock only for fallback, for amd/intel because it isnt tested yet
-static GpuTopError create_default_backend(
+static GpuTopError create_named_backend(
+    const char *name,
     GpuBackend *backend,
-    bool *used_mock)
+    const GpuBackendOptions *options)
 {
-    GpuTopError error;
-
-    *used_mock = true;
+    if (strcmp(name, "mock") == 0) {
+        return gputop_mock_backend_create(backend, options);
+    }
 
 #if defined(GPUTOP_HAS_NVIDIA)
-    {
-        GpuDevice probe[GPUTOP_MAX_DEVICES];
-        size_t probe_count = 0;
-
-        if (gputop_nvidia_backend_create(backend, NULL) == GPUTOP_OK) {
-            error = backend->ops->initialize(backend);
-
-            if (error == GPUTOP_OK) {
-                error = backend->ops->discover(
-                    backend,
-                    probe,
-                    GPUTOP_MAX_DEVICES,
-                    &probe_count
-                );
-            }
-
-            if (error == GPUTOP_OK && probe_count > 0) {
-                *used_mock = false;
-                return GPUTOP_OK;
-            }
-
-            backend->ops->shutdown(backend);
-        }
+    if (strcmp(name, "nvidia") == 0) {
+        return gputop_nvidia_backend_create(backend, options);
     }
 #endif
 
-    error = gputop_mock_backend_create(backend, NULL);
+    if (strcmp(name, "amd") == 0) {
+        return gputop_amd_backend_create(backend, options);
+    }
+
+    if (strcmp(name, "intel") == 0) {
+        return gputop_intel_backend_create(backend, options);
+    }
+
+    return GPUTOP_ERROR_INVALID_ARGUMENT;
+}
+
+static GpuTopError try_backend(
+    const char *name,
+    const GpuBackendOptions *options,
+    bool *has_device)
+{
+    GpuBackend backend = {0};
+    GpuDevice devices[GPUTOP_MAX_DEVICES];
+
+    size_t device_count = 0;
+    GpuTopError error;
+
+    *has_device = false;
+
+    error = create_named_backend(name, &backend, options);
 
     if (error != GPUTOP_OK) {
         return error;
     }
 
-    return backend->ops->initialize(backend);
-}
-
-int main(int argc, char *argv[])
-{
-    GpuBackend backend = {0};
-    GpuDevice devices[GPUTOP_MAX_DEVICES];
-    GpuProcessInfo processes[GPUTOP_MAX_PROCESSES];
-
-    size_t device_count = 0;
-    size_t process_count = 0;
-    size_t i;
-
-    bool used_mock = false;
-    GpuTopError error;
-
-    (void)argv;
-
-    if (argc > 1) {
-        fprintf(stderr, "usage: gputop\n");
-        return 1;
-    }
-
-    error = create_default_backend(&backend, &used_mock);
+    error = backend.ops->initialize(&backend);
 
     if (error != GPUTOP_OK) {
-        gputop_log_error("%s", gputop_strerror(error));
-        return 1;
-    }
-
-    if (used_mock) {
-        fprintf(stderr, "gputop: no NVIDIA GPU found, using mock\n");
+        backend.ops->shutdown(&backend);
+        return error;
     }
 
     error = backend.ops->discover(
@@ -156,67 +81,236 @@ int main(int argc, char *argv[])
         &device_count
     );
 
+    backend.ops->shutdown(&backend);
+
     if (error != GPUTOP_OK) {
-        gputop_log_error("discover: %s", gputop_strerror(error));
+        return error;
+    }
+
+    *has_device = device_count > 0;
+
+    return GPUTOP_OK;
+}
+
+/* mock on fallback */
+static GpuTopError create_selected_backend(
+    const char *requested,
+    GpuBackend *backend,
+    const GpuBackendOptions *options,
+    bool *used_mock)
+{
+    static const char *const auto_names[] = {
+        "nvidia",
+        "amd",
+        "intel"
+    };
+
+    size_t i;
+
+    *used_mock = false;
+
+    if (strcmp(requested, "auto") != 0) {
+        *used_mock = strcmp(requested, "mock") == 0;
+        return create_named_backend(requested, backend, options);
+    }
+
+    for (i = 0; i < sizeof(auto_names) / sizeof(auto_names[0]); i++) {
+        bool has_device = false;
+
+        if (try_backend(auto_names[i], options, &has_device) ==
+                GPUTOP_OK &&
+            has_device) {
+            return create_named_backend(auto_names[i],
+                                        backend, options);
+        }
+    }
+
+    *used_mock = true;
+    return gputop_mock_backend_create(backend, options);
+}
+
+static const char *state_name(GpuDeviceState state)
+{
+    switch (state) {
+    case GPU_DEVICE_READY:
+        return "READY";
+    case GPU_DEVICE_DEGRADED:
+        return "DEGRADED";
+    case GPU_DEVICE_LOST:
+        return "LOST";
+    }
+
+    return "?";
+}
+
+static void print_snapshot_line(
+    const GpuDevice *device,
+    GpuDeviceState state,
+    const GpuTelemetry *telemetry)
+{
+    char utilization[24];
+    char temperature[24];
+    char power[24];
+    char memory[64];
+
+    if (telemetry->utilization_valid) {
+        snprintf(utilization, sizeof(utilization), "%" PRIu32 "%%",
+                 telemetry->utilization_percent);
+    } else {
+        strcpy(utilization, "N/A");
+    }
+
+    if (telemetry->temperature_valid) {
+        snprintf(temperature, sizeof(temperature), "%.1fC",
+                 telemetry->temperature_celsius);
+    } else {
+        strcpy(temperature, "N/A");
+    }
+
+    if (telemetry->power_valid) {
+        snprintf(power, sizeof(power), "%" PRIu32 "mW",
+                 telemetry->power_mw);
+    } else {
+        strcpy(power, "N/A");
+    }
+
+    if (telemetry->memory.valid) {
+        snprintf(memory, sizeof(memory), "%" PRIu64 "/%" PRIu64,
+                 telemetry->memory.used_bytes,
+                 telemetry->memory.total_bytes);
+    } else {
+        strcpy(memory, "N/A");
+    }
+
+    printf("%s [%s] util=%s temp=%s power=%s mem=%s\n",
+           device->name,
+           state_name(state),
+           utilization,
+           temperature,
+           power,
+           memory);
+}
+
+/* piped output has no terminal to draw on, print per line instead */
+static int run_headless(GpuSampler *sampler)
+{
+    GpuSnapshot snapshot;
+
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
+
+    while (!stop_requested) {
+        struct timespec delay = {0, 200000000L};
+        size_t i;
+
+        nanosleep(&delay, NULL);
+
+        if (gputop_sampler_snapshot_copy(sampler, &snapshot) != GPUTOP_OK) {
+            continue;
+        }
+
+        if (snapshot.device_count == 0) {
+            printf("no GPU found\n");
+        } else {
+            for (i = 0; i < snapshot.device_count; i++) {
+                print_snapshot_line(
+                    &snapshot.devices[i],
+                    snapshot.states[i],
+                    &snapshot.telemetry[i]
+                );
+            }
+        }
+
+        fflush(stdout);
+    }
+
+    return 0;
+}
+
+int main(int argc, char *argv[])
+{
+    GputopConfig config;
+    GpuBackend backend = {0};
+    GpuSampler *sampler = NULL;
+    GpuBackendOptions options;
+
+    bool used_mock = false;
+    GpuTopError error;
+    int result;
+
+    (void)argv;
+
+    if (argc > 1) {
+        fprintf(stderr, "usage: gputop\n");
+        return 1;
+    }
+
+    error = gputop_config_load_default(&config);
+
+    if (error != GPUTOP_OK) {
+        gputop_log_error("config: %s", gputop_strerror(error));
+        return 1;
+    }
+
+    options.sysfs_root = getenv("GPUTOP_SYSFS_ROOT");
+    options.proc_root = getenv("GPUTOP_PROC_ROOT");
+
+    error = create_selected_backend(
+        config.backend,
+        &backend,
+        &options,
+        &used_mock
+    );
+
+    if (error != GPUTOP_OK) {
+        gputop_log_error("backend '%s': %s",
+                         config.backend,
+                         gputop_strerror(error));
+        return 1;
+    }
+
+    if (used_mock) {
+        fprintf(stderr,
+                "gputop: no GPU found, using mock\n");
+    }
+
+    error = backend.ops->initialize(&backend);
+
+    if (error != GPUTOP_OK) {
+        gputop_log_error("initialize: %s", gputop_strerror(error));
         backend.ops->shutdown(&backend);
         return 1;
     }
 
-    if (device_count == 0) {
-        printf("no GPU found\n");
+    error = gputop_sampler_create(
+        &backend,
+        config.sample_interval_ms,
+        config.history_capacity,
+        &sampler
+    );
+
+    if (error != GPUTOP_OK) {
+        gputop_log_error("sampler: %s", gputop_strerror(error));
+        backend.ops->shutdown(&backend);
+        return 1;
     }
 
-    for (i = 0; i < device_count; i++) {
-        GpuTelemetry telemetry;
-        size_t j;
+    error = gputop_sampler_start(sampler);
 
-        printf("[%" PRIu32 "] %s (%s) %s\n",
-               devices[i].index,
-               devices[i].name,
-               vendor_name(devices[i].vendor),
-               devices[i].uuid);
-
-        error = backend.ops->read_telemetry(
-            &backend,
-            &devices[i],
-            &telemetry
-        );
-
-        if (error == GPUTOP_OK) {
-            print_telemetry(&telemetry);
-        } else {
-            gputop_log_error("read_telemetry[%zu]: %s",
-                             i,
-                             gputop_strerror(error));
-        }
-
-        error = backend.ops->read_processes(
-            &backend,
-            &devices[i],
-            processes,
-            GPUTOP_MAX_PROCESSES,
-            &process_count
-        );
-
-        if (error == GPUTOP_OK) {
-            for (j = 0; j < process_count; j++) {
-                if (processes[j].used_bytes_valid) {
-                    printf("  pid %" PRIu32 ": %" PRIu64 " bytes\n",
-                           processes[j].pid,
-                           processes[j].used_bytes);
-                } else {
-                    printf("  pid %" PRIu32 ": N/A\n",
-                           processes[j].pid);
-                }
-            }
-        } else {
-            gputop_log_error("read_processes[%zu]: %s",
-                             i,
-                             gputop_strerror(error));
-        }
+    if (error != GPUTOP_OK) {
+        gputop_log_error("sampler start: %s", gputop_strerror(error));
+        gputop_sampler_destroy(sampler);
+        backend.ops->shutdown(&backend);
+        return 1;
     }
 
+    result = isatty(STDIN_FILENO)
+        ? gputop_ui_run(sampler)
+        : run_headless(sampler);
+
+    gputop_sampler_stop(sampler);
+    gputop_sampler_destroy(sampler);
     backend.ops->shutdown(&backend);
 
-    return 0;
+    return result;
 }
