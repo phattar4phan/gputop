@@ -1,5 +1,5 @@
-#include "headers/gpu.h"
-#include "headers/time.h"
+#include "header/gpu.h"
+#include "header/time.h"
 
 #include <stdlib.h>
 #include <string.h>
